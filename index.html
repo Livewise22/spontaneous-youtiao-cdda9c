@@ -1,0 +1,1462 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>LiveWise Lead Scrubbing Bot v4</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: 'Segoe UI', Arial, sans-serif; background: #EEF2F7; }
+  .modal-overlay { position:fixed;inset:0;background:rgba(0,0,0,0.55);z-index:1000;display:flex;align-items:center;justify-content:center;padding:20px; }
+  .btn { cursor:pointer; border:none; border-radius:7px; font-weight:bold; transition:opacity .15s; }
+  .btn:hover { opacity:.88; }
+  .btn:disabled { opacity:.5; cursor:default; }
+  table { width:100%; border-collapse:collapse; }
+  th { position:sticky; top:0; z-index:5; }
+  tr:hover td { background:#EFF6FF !important; }
+  pre { white-space:pre-wrap; word-break:break-word; }
+  .progress-fill { transition: width .3s; }
+  input:focus, textarea:focus { outline:2px solid #1B4F8A; }
+  ::-webkit-scrollbar { width:6px; height:6px; }
+  ::-webkit-scrollbar-track { background:#F1F1F1; }
+  ::-webkit-scrollbar-thumb { background:#CBD5E1; border-radius:3px; }
+</style>
+</head>
+<body>
+
+<div id="app"></div>
+
+<script>
+// ─────────────────────────────────────────────────────────────────
+// CONFIGURATION
+// ─────────────────────────────────────────────────────────────────
+const FHIR_BASE = "https://us107.ir4.edifecscloud.com/lac/fhir/pd/R4";
+
+const AGENTS = {
+  dennis: {
+    id:"dennis", name:"Dennis Gibbs", email:"dennis@livewiseinsurance.com",
+    phone:"(213) 720-2323", company:"LiveWise Insurance Services",
+    ghlLocationId:"MvmH029dWkvSeJV9Dg0f",
+    ghlApiKey:"pit-91afbff5-e777-4c2f-8292-ef7435329b4c",
+    color:"#1B4F8A", slackHandle:"@Dennis",
+    keywords:["dennis","gibbs","livewise"],
+  },
+  lorenzo: {
+    id:"lorenzo", name:"Lorenzo Martinez", email:"lorenzo@lomarinsurance.com",
+    phone:"(213)-868-3092", company:"Lomar Insurance",
+    ghlLocationId:"qexsJWWTyyUsZ7BMtMNy",
+    ghlApiKey: localStorage.getItem("lorenzo_api_key") || "",
+    color:"#065F46", slackHandle:"@Lorenzo",
+    keywords:["lorenzo","martinez","lomar"],
+  },
+};
+
+// ─────────────────────────────────────────────────────────────────
+// DHS / IPA RULES
+// ─────────────────────────────────────────────────────────────────
+const DHS_IPA     = new Set(["HUMC","LACMC","OVMC","RLAC","MLKC","LAAC","HDRHC","AVHD","DHS"]);
+const VERIFY_IPA  = new Set(["PIPC","PROH","HCLA","HCHC","CFCL","HHHC","UCLA","PIPS","LAAV","LAAC"]);
+const DHS_KEYWORDS = ["LAC+USC","HARBOR-UCLA","HARBOR UCLA","OLIVE VIEW","RANCHO LOS AMIGOS",
+  "MLK COMMUNITY","MARTIN LUTHER KING","HIGH DESERT REGIONAL","ANTELOPE VALLEY",
+  "DHS AMBULATORY","LA COUNTY DHS","L.A. COUNTY DHS","COUNTY HOSPITAL",
+  "DEPT OF HEALTH","DEPARTMENT OF HEALTH"];
+
+// ─────────────────────────────────────────────────────────────────
+// STATE
+// ─────────────────────────────────────────────────────────────────
+let state = {
+  view: "upload",           // upload | results | detail
+  leads: [],
+  fileName: "",
+  agentId: null,
+  filter: "all",
+  selectedLeadId: null,
+  ghlStatus: {},            // leadId → {status, msg}
+  pcpVerifying: {},         // leadId → bool
+  aiAnalysis: {},           // leadId → text
+  aiLoading: {},            // leadId → bool
+  slackText: "",
+  slackSending: false,
+  slackSent: false,
+  makeWebhookUrl:    localStorage.getItem("make_webhook_url") || "",
+  makeGhlWebhookUrl: localStorage.getItem("make_ghl_webhook_url") || "",
+  dragging: false,
+  batchVerifying: false,
+  batchProgress: {done:0, total:0},
+  pushingAll: false,
+  settingsOpen: false,
+  agentPickerOpen: false,
+  copied: {},               // key → timeout id
+  lorenzoPatch: {apiKey:"", phone:""},
+};
+
+function setState(patch) {
+  Object.assign(state, typeof patch === "function" ? patch(state) : patch);
+  render();
+}
+
+function agent() { return state.agentId ? AGENTS[state.agentId] : null; }
+function selectedLead() { return state.leads.find(l => l.id === state.selectedLeadId); }
+
+// ─────────────────────────────────────────────────────────────────
+// HELPERS
+// ─────────────────────────────────────────────────────────────────
+function excelDateToString(val) {
+  if (!val) return "";
+  if (val instanceof Date) return `${val.getMonth()+1}/${val.getDate()}/${val.getFullYear()}`;
+  if (typeof val === "number") {
+    try { const d = XLSX.SSF.parse_date_code(val); if (d) return `${d.m}/${d.d}/${d.y}`; } catch(e){}
+  }
+  return String(val);
+}
+
+function detectAgent(filename) {
+  const fn = filename.toLowerCase();
+  for (const [key, ag] of Object.entries(AGENTS)) {
+    if (ag.keywords.some(kw => fn.includes(kw))) return key;
+  }
+  return null;
+}
+
+function classifyLead(lead) {
+  const ipa    = (lead.ipa || "").toUpperCase().trim();
+  const pcp    = (lead.pcpName || "").toUpperCase().trim();
+  const age    = parseInt(lead.age) || 0;
+
+  // ── DHS: LA County facility — member still eligible, needs alt carrier ──
+  const isDHS = DHS_IPA.has(ipa)
+    || ["LAA","DHS"].some(p => ipa.startsWith(p) && ipa !== "PIPS")
+    || DHS_KEYWORDS.some(kw => pcp.includes(kw));
+
+  // ── "LA CARE HEALTH PLAN" in PCP = Has Medicare, MBI withheld by LA Care ──
+  const mbiWithheld = ["LA CARE HEALTH PLAN","L.A. CARE HEALTH PLAN","LACARE HEALTH PLAN"].includes(pcp);
+
+  // ── Truly unknown PCP = blank or XXXX placeholder ──
+  const pcpUnknown = !isDHS && !mbiWithheld && (
+    pcp === "" || pcp === "XXXX" || ipa === "XXXX" || ipa === ""
+  );
+
+  // ── Age flags ──
+  const isTurning65 = age === 64;
+  const noMedicareYet = age >= 65 && !lead.mbi?.trim();
+
+  // ── MBI on file ──
+  const hasMBI = !!(lead.mbi && String(lead.mbi).trim()
+    && !["nan","null","undefined",""].includes(String(lead.mbi).toLowerCase().trim()));
+
+  let status, tag, ghlStage, enrollStrategy, pcpNetworkLabel;
+
+  if (isDHS) {
+    status         = "LA County Facility — Alt Carrier";
+    tag            = "Alt-Carrier-Needed";
+    ghlStage       = "Needs Review";
+    pcpNetworkLabel = "LA County Medical Facility (DHS)";
+    enrollStrategy = "DHS facility does not accept Medicare Advantage. Member is still eligible — find alternative MA carrier (Anthem, Molina, SCAN) in their area.";
+
+  } else if (isTurning65) {
+    status         = "Turning 65 — ICEP Opportunity";
+    tag            = "ICEP-Turning-65";
+    ghlStage       = "Ready to Contact";
+    pcpNetworkLabel = "Pending — Not Yet on Medicare";
+    enrollStrategy = "Member is 64 and aging into Medicare. Initial Coverage Election Period (ICEP) — prime time to enroll in D-SNP. Confirm Medicare Part A & B effective date and begin enrollment process.";
+
+  } else if (noMedicareYet) {
+    status         = "Medicare Not Yet Active";
+    tag            = "Medicare-Enrollment-Needed";
+    ghlStage       = "Needs Review";
+    pcpNetworkLabel = "Pending — Medicare Not Active";
+    enrollStrategy = "Member is 65+ but Medicare does not appear active yet. Assist with Medicare enrollment first, then enroll in D-SNP once Parts A & B are confirmed.";
+
+  } else if (mbiWithheld && !hasMBI) {
+    status         = "Has Medicare — Run MBI Lookup";
+    tag            = "MBI-Pending";
+    ghlStage       = "Needs Review";
+    pcpNetworkLabel = "Pending Verification";
+    enrollStrategy = "LA Care confirmed Medicare exists but did not provide the MBI. Run Humana DSNP lookup using Medi-Cal # and DOB. Once MBI retrieved, verify Medicare PCP on call.";
+
+  } else if (mbiWithheld && hasMBI) {
+    status         = "Ready to Contact";
+    tag            = "Ready-to-Contact";
+    ghlStage       = "Ready to Contact";
+    pcpNetworkLabel = "Pending Verification";
+    enrollStrategy = "MBI on file. Ask member who their Medicare doctor is on the call — LA Care's PCP field shows 'LA Care Health Plan' which means their Medicare PCP is unknown. Verify and match to LA Care network or find alternate carrier.";
+
+  } else if (pcpUnknown && !hasMBI) {
+    status         = "MBI Needed — Medicare PCP Unknown";
+    tag            = "MBI-Pending";
+    ghlStage       = "Needs Review";
+    pcpNetworkLabel = "Unknown — Ask on Call";
+    enrollStrategy = "No MBI on file and Medicare PCP is unknown. Run MBI lookup first, then ask member who their Medicare doctor is during the call.";
+
+  } else if (pcpUnknown && hasMBI) {
+    status         = "Ready — Ask Medicare PCP on Call";
+    tag            = "Medicare-PCP-Unknown";
+    ghlStage       = "Ready to Contact";
+    pcpNetworkLabel = "Unknown — Ask on Call";
+    enrollStrategy = "MBI on file but Medicare PCP is unknown to LA Care. Ask member who their primary doctor is on the call, then determine if that doctor is in LA Care network or if alternate carrier is needed.";
+
+  } else if (!hasMBI) {
+    status         = "MBI Lookup Needed";
+    tag            = "MBI-Pending";
+    ghlStage       = "Needs Review";
+    pcpNetworkLabel = "Pending Verification";
+    enrollStrategy = "Need MBI before proceeding. Run Humana DSNP lookup using Medi-Cal # and DOB.";
+
+  } else {
+    status         = "Ready to Contact";
+    tag            = "Ready-to-Contact";
+    ghlStage       = "Ready to Contact";
+    pcpNetworkLabel = "Pending Verification";
+    enrollStrategy = "MBI on file. Verify PCP network — if in LA Care, enroll with LA Care. If not, offer PCP switch to LA Care or find alternate carrier that includes their doctor.";
+  }
+
+  const lacareUrl = (pcpUnknown || mbiWithheld)
+    ? "https://providers.lacare.org/s/find-doctor-or-hospital"
+    : `https://providers.lacare.org/s/find-doctor-or-hospital?name=${encodeURIComponent((lead.pcpName||"").trim())}`;
+
+  const ghlNotes = [
+    `Scrub Date: ${new Date().toLocaleDateString()}`,
+    `Lead Date: ${lead.leadDate||"—"}`,
+    `Agent: ${lead.agentName||"—"}`,
+    `Status: ${status}`,
+    `GHL Tag: ${tag}`,
+    `─────────────────────────`,
+    `MBI: ${hasMBI ? lead.mbi : "⚠ PENDING — Run Humana DSNP lookup"}`,
+    `Medi-Cal #: ${lead.mediCalNumber}`,
+    `PCP (Medi-Cal): ${lead.pcpName || "—"}`,
+    `PCP Network: ${pcpNetworkLabel}`,
+    `IPA/Network: ${lead.ipa || "—"}`,
+    `Age: ${lead.age} | Language: ${lead.language || "—"}`,
+    `DOB: ${lead.dob}`,
+    `─────────────────────────`,
+    `STRATEGY: ${enrollStrategy}`,
+  ].join("\n");
+
+  return { status, tag, ghlStage, lacareUrl, ghlNotes, isDHS, noPCP: pcpUnknown || mbiWithheld, mbiWithheld, pcpUnknown, isTurning65, noMedicareYet, hasMBI, enrollStrategy, pcpNetworkLabel };
+}
+
+function parseExcel(buffer) {
+  const wb  = XLSX.read(buffer, { type:"array", cellDates:true });
+  const ws  = wb.Sheets[wb.SheetNames[0]];
+  const raw = XLSX.utils.sheet_to_json(ws, { header:1, defval:"" });
+  if (!raw.length) return [];
+
+  // ── Find header row (first row containing "Medi-Cal" or "MBI") ──
+  let headerRowIdx = 0;
+  for (let i = 0; i < Math.min(5, raw.length); i++) {
+    const rowStr = raw[i].join("|").toLowerCase();
+    if (rowStr.includes("medi-cal") || rowStr.includes("medicaid") || rowStr.includes("mbi")) {
+      headerRowIdx = i;
+      break;
+    }
+  }
+
+  const headerRow = raw[headerRowIdx].map(h => String(h||"").trim().toLowerCase());
+  const dataRows  = raw.slice(headerRowIdx + 1);
+
+  // ── Column lookup: exact match first, then word-boundary match ──
+  // This prevents "age" from matching "language", "phone" from matching "agent phone", etc.
+  function col(names) {
+    for (const name of names) {
+      const n = name.toLowerCase();
+      // 1. Exact match
+      let idx = headerRow.findIndex(h => h === n);
+      if (idx >= 0) return idx;
+      // 2. Word-boundary match (prevents "age" → "language" etc.)
+      const escaped = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`(?:^|[^a-z])${escaped}(?:[^a-z]|$)`);
+      idx = headerRow.findIndex(h => re.test(h));
+      if (idx >= 0) return idx;
+    }
+    return -1;
+  }
+
+  const COL = {
+    mediCal:   col(["medi-cal number","medi-cal","medicaid number","medicaid"]),
+    mbi:       col(["mbi"]),
+    firstName: col(["first name","firstname"]),
+    lastName:  col(["last name","lastname"]),
+    fullName:  col(["member name","beneficiary name","full name"]),
+    gender:    col(["gender","sex"]),
+    effDate:   col(["effective date","eff date","eff_date","start date"]),
+    dob:       col(["dob","date of birth","birth date","birthdate"]),
+    age:       col(["age"]),
+    pcpName:   col(["pcpname","pcp name","pcp","primary care","provider name"]),
+    ipa:       col(["network/ipa","network / ipa","ipa","network","plan"]),
+    phone:     col(["phone"]),
+    mobile:    col(["mobile","cell"]),
+    language:  col(["language","lang","preferred language"]),
+    address:   col(["address","street","addr"]),
+    city:      col(["city"]),
+    state:     col(["state"]),
+    zip:       col(["zip","postal","zip code"]),
+    leadSource:    col(["lead source"]),
+    clientProduct: col(["client product type","client product","product type"]),
+    agentName:     col(["agent name"]),
+    agentPhone:    col(["agent phone number","agent phone"]),
+    agentEmail:    col(["agent email"]),
+    leadDate:      col(["lead date"]),
+  };
+
+  // Debug: surface which columns were NOT found
+  const missing = Object.entries(COL).filter(([,v]) => v < 0).map(([k]) => k);
+  if (missing.length > 5) {
+    const found = headerRow.filter(h => h).join(", ");
+    throw new Error(`Could not map enough columns.\n\nHeaders found in your file:\n${found}\n\nColumns not matched: ${missing.join(", ")}\n\nMake sure Row 1 has headers like "Medi-Cal Number", "PCPName", "DOB", etc.`);
+  }
+
+  function get(row, key) {
+    const idx = COL[key];
+    if (idx < 0) return "";
+    const val = row[idx];
+    if (val === undefined || val === null) return "";
+    if (val instanceof Date) return excelDateToString(val);
+    return String(val).trim();
+  }
+
+  function getDate(row, key) {
+    const idx = COL[key];
+    if (idx < 0) return "";
+    return excelDateToString(row[idx]);
+  }
+
+  function getPhone(row, key) {
+    return get(row, key).replace(/\.0$/, "").replace(/\s/g,"");
+  }
+
+  function resolveGender(raw) {
+    const v = String(raw||"").trim().toUpperCase();
+    if (v === "M" || v === "MALE")   return "Male";
+    if (v === "F" || v === "FEMALE") return "Female";
+    return v || "";
+  }
+
+  function resolveName(row) {
+    const fn = get(row, "firstName");
+    const ln = get(row, "lastName");
+    if (fn || ln) return { firstName: fn, lastName: ln };
+    const full = get(row, "fullName");
+    if (full) {
+      const parts = full.trim().split(/\s+/);
+      return { firstName: parts.slice(0,-1).join(" "), lastName: parts[parts.length-1] };
+    }
+    return { firstName: "", lastName: "" };
+  }
+
+  return dataRows
+    .filter(r => r.some(c => c !== ""))
+    .map(r => {
+      const { firstName, lastName } = resolveName(r);
+      return {
+        mediCalNumber: get(r, "mediCal"),
+        mbi:           get(r, "mbi"),
+        firstName,
+        lastName,
+        gender:        resolveGender(get(r, "gender")),
+        effectiveDate: getDate(r, "effDate"),
+        dob:           getDate(r, "dob"),
+        age:           get(r, "age"),
+        pcpName:       get(r, "pcpName"),
+        ipa:           get(r, "ipa").toUpperCase(),
+        phone:         getPhone(r, "phone"),
+        mobile:        getPhone(r, "mobile"),
+        language:      get(r, "language"),
+        address:       get(r, "address"),
+        city:          get(r, "city"),
+        state:         get(r, "state"),
+        zip:           getPhone(r, "zip"),
+        leadSource:    get(r, "leadSource")    || "LA Care Lead",
+        clientProduct: get(r, "clientProduct") || "Prospect",
+        agentName:     get(r, "agentName"),
+        agentPhone:    get(r, "agentPhone"),
+        agentEmail:    get(r, "agentEmail"),
+        leadDate:      getDate(r, "leadDate"),
+      };
+    })
+    .filter(r => r.mediCalNumber && r.mediCalNumber.length > 4);
+}
+
+// ─────────────────────────────────────────────────────────────────
+// COPY TO CLIPBOARD
+// ─────────────────────────────────────────────────────────────────
+function copyText(text, key) {
+  navigator.clipboard.writeText(text).catch(() => {
+    const ta = document.createElement("textarea");
+    ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove();
+  });
+  if (state.copied[key]) clearTimeout(state.copied[key]);
+  const tid = setTimeout(() => setState(s => { const c={...s.copied}; delete c[key]; return {copied:c}; }), 2000);
+  setState(s => ({ copied: {...s.copied, [key]: tid} }));
+}
+
+// ─────────────────────────────────────────────────────────────────
+// FILE PROCESSING
+// ─────────────────────────────────────────────────────────────────
+function processFile(file) {
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    try {
+      const parsed = parseExcel(new Uint8Array(e.target.result));
+      if (!parsed.length) { alert("No leads found. Make sure this is the LA Care DSNP leads .xlsx file."); return; }
+
+      // Lead date: prefer column W from file, fall back to filename date, then today
+      const firstLeadDate = parsed.find(l => l.leadDate)?.leadDate || "";
+      const dm = file.name.match(/(\d+)[_\-\/](\d+)[_\-\/](\d+)/);
+      const fallbackDate = dm ? `${dm[1]}/${dm[2]}/${dm[3]}` : new Date().toLocaleDateString();
+
+      const enriched = parsed.map((l,i) => ({
+        ...l,
+        leadDate: l.leadDate || firstLeadDate || fallbackDate,
+        ...classifyLead(l),
+        id:i,
+        pcpVerification:null,
+      }));
+
+      // Auto-detect agent: first try filename, then agentName column in file
+      let detectedId = detectAgent(file.name);
+      if (!detectedId) {
+        const fileAgentName = (enriched[0]?.agentName||"").toLowerCase();
+        if (fileAgentName.includes("dennis")||fileAgentName.includes("gibbs")) detectedId = "dennis";
+        else if (fileAgentName.includes("lorenzo")||fileAgentName.includes("martinez")) detectedId = "lorenzo";
+      }
+
+      setState({
+        leads: enriched, fileName: file.name,
+        ghlStatus: {}, slackText: "", filter: "all", pcpVerifying: {},
+        aiAnalysis: {}, aiLoading: {},
+        agentId: detectedId,
+        agentPickerOpen: !detectedId,
+        view: "results",
+      });
+    } catch(err) { alert("Could not read file. Please upload the original LA Care DSNP .xlsx file.\n\n" + err.message); console.error(err); }
+  };
+  reader.readAsArrayBuffer(file);
+}
+
+// ─────────────────────────────────────────────────────────────────
+// PCP VERIFICATION  (LA Care FHIR)
+// ─────────────────────────────────────────────────────────────────
+function extractSearchName(pcpName) {
+  if (!pcpName) return null;
+  const clean = pcpName.replace(/^(dr\.?|drs\.?|md\.?|do\.?)\s+/i,"").trim();
+  if (clean.includes(",")) return clean.split(",")[0].trim();
+  const parts = clean.split(/\s+/);
+  return parts[parts.length-1];
+}
+
+function formatFHIRName(nameArr) {
+  if (!nameArr?.length) return "";
+  const n = nameArr[0];
+  return [(n.prefix||[]).join(" "), (n.given||[]).join(" "), n.family||""].filter(Boolean).join(" ");
+}
+
+async function verifyPCPInNetwork(pcpName) {
+  const searchName = extractSearchName(pcpName);
+  if (!searchName || searchName.length < 2) return { status:"no_name", message:"No PCP name to verify" };
+  try {
+    const res = await fetch(`${FHIR_BASE}/Practitioner?name=${encodeURIComponent(searchName)}&_count=20`, {
+      headers: { "Accept":"application/fhir+json" },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) throw new Error(`API ${res.status}`);
+    const bundle = await res.json();
+    const total = bundle.total ?? 0;
+    const entries = bundle.entry ?? [];
+    if (!total || !entries.length) return { status:"not_found", message:`"${searchName}" not found in LA Care directory`, searchName };
+
+    const practIds = entries.slice(0,5).map(e => e.resource.id);
+    let medicareMatch = null, lacareMatch = null;
+
+    for (const pid of practIds) {
+      const roleRes = await fetch(`${FHIR_BASE}/PractitionerRole?practitioner=${pid}&_count=10`, {
+        headers: { "Accept":"application/fhir+json" }, signal: AbortSignal.timeout(8000),
+      });
+      if (!roleRes.ok) continue;
+      const roleBundle = await roleRes.json();
+      const roles = (roleBundle.entry??[]).map(e=>e.resource);
+      for (const role of roles) {
+        const networks = role.network??[];
+        const org = role.organization?.display??"";
+        const locDisplay = role.location?.[0]?.display??"";
+        for (const net of networks) {
+          const netName = (net.display??"").toUpperCase();
+          if (netName.includes("MEDICARE")||netName.includes("DSNP")||netName.includes("D-SNP")) {
+            const pract = entries.find(e=>e.resource.id===pid);
+            medicareMatch = { name:formatFHIRName(pract?.resource?.name), specialty:role.specialty?.[0]?.coding?.[0]?.display??"", org, location:locDisplay, network:net.display };
+            break;
+          }
+          if (!lacareMatch && netName.includes("LA CARE")) {
+            const pract = entries.find(e=>e.resource.id===pid);
+            lacareMatch = { name:formatFHIRName(pract?.resource?.name), specialty:role.specialty?.[0]?.coding?.[0]?.display??"", org, location:locDisplay, network:net.display };
+          }
+        }
+        if (medicareMatch) break;
+      }
+      if (medicareMatch) break;
+    }
+
+    if (medicareMatch) return { status:"confirmed_medicare", message:"✅ Confirmed in-network for LA Care Medicare Plus", match:medicareMatch, searchName, total };
+    if (lacareMatch)   return { status:"lacare_not_medicare", message:"⚠️ In LA Care network — verify Medicare Plus plan", match:lacareMatch, searchName, total };
+    const best = entries[0].resource;
+    return { status:"found_unconfirmed", message:`Found ${total} match(es) — verify Medicare Plus plan`, match:{name:formatFHIRName(best.name)}, searchName, total };
+
+  } catch(err) {
+    if (err.name==="TimeoutError"||err.name==="AbortError") return { status:"timeout", message:"LA Care API timed out — try again", searchName };
+    if (err.message.includes("fetch")||err.message.includes("NetworkError")||err.message.includes("CORS"))
+      return { status:"cors_error", message:"Cannot reach LA Care API from this browser — verify manually", searchName };
+    return { status:"error", message:err.message, searchName };
+  }
+}
+
+function updateLead(id, patch) {
+  setState(s => ({ leads: s.leads.map(l => l.id===id ? {...l,...patch} : l) }));
+}
+
+function pcpLabelFromResult(result, isDHS) {
+  if (isDHS) return "LA County Medical Facility (DHS)";
+  if (!result) return "Pending Verification";
+  if (result.status==="confirmed_medicare"||result.status==="lacare_not_medicare"||result.status==="found_unconfirmed") return "In LA Care Network";
+  if (result.status==="not_found") return "Not in LA Care Network";
+  return "Pending Verification";
+}
+
+async function verifySinglePCP(lead) {
+  if (lead.isDHS||lead.noPCP) return;
+  setState(s => ({ pcpVerifying: {...s.pcpVerifying, [lead.id]:true} }));
+  const result = await verifyPCPInNetwork(lead.pcpName);
+  const pcpNetworkLabel = pcpLabelFromResult(result, lead.isDHS);
+  updateLead(lead.id, { pcpVerification: result, pcpNetworkLabel });
+  setState(s => ({ pcpVerifying: {...s.pcpVerifying, [lead.id]:false} }));
+}
+
+async function batchVerifyAllPCPs() {
+  const toVerify = state.leads.filter(l => !l.isDHS&&!l.noPCP&&l.pcpName&&
+    (!l.pcpVerification||l.pcpVerification.status==="error"||l.pcpVerification.status==="timeout"));
+  if (!toVerify.length) return;
+  setState({ batchVerifying:true, batchProgress:{done:0,total:toVerify.length} });
+  for (let i=0;i<toVerify.length;i++) {
+    const lead = toVerify[i];
+    setState(s => ({ pcpVerifying:{...s.pcpVerifying,[lead.id]:true} }));
+    const result = await verifyPCPInNetwork(lead.pcpName);
+    const pcpNetworkLabel = pcpLabelFromResult(result, lead.isDHS);
+    updateLead(lead.id, { pcpVerification:result, pcpNetworkLabel });
+    setState(s => ({ pcpVerifying:{...s.pcpVerifying,[lead.id]:false}, batchProgress:{done:i+1,total:toVerify.length} }));
+    await new Promise(r=>setTimeout(r,650));
+  }
+  setState({ batchVerifying:false, batchProgress:{done:0,total:0} });
+}
+
+// ─────────────────────────────────────────────────────────────────
+// GHL PUSH
+// ─────────────────────────────────────────────────────────────────
+async function pushLeadToGHL(lead) {
+  const ag = agent();
+  if (!ag?.ghlApiKey && !state.makeGhlWebhookUrl) {
+    alert(`GHL is not configured. Either:\n• Set your GHL API key in ⚙️ Settings, OR\n• Set up the Make.com GHL webhook in ⚙️ Settings (recommended — works from any device).`);
+    return;
+  }
+  setState(s => ({ ghlStatus:{...s.ghlStatus,[lead.id]:{status:"pushing",msg:"Sending to GHL…"}} }));
+  try {
+    const agentName  = lead.agentName  || ag.name;
+    const agentPhone = lead.agentPhone || ag.phone;
+    const agentEmail = lead.agentEmail || ag.email;
+    const pcpNetwork = lead.pcpNetworkLabel || (lead.isDHS ? "LA County Medical Facility (DHS)" : "Pending Verification");
+    const vText = lead.pcpVerification ? `${pcpNetwork} — ${lead.pcpVerification.message}` : pcpNetwork;
+
+    // Build note body (used by both routes)
+    const pcpVerifyLineNote = lead.pcpVerification
+      ? `\nPCP NETWORK STATUS: ${pcpNetwork}\nVerification Detail: ${lead.pcpVerification.message}${lead.pcpVerification.match?`\n  → Matched: ${lead.pcpVerification.match.name}${lead.pcpVerification.match.specialty?" — "+lead.pcpVerification.match.specialty:""}${lead.pcpVerification.match.org?" at "+lead.pcpVerification.match.org:""}`:""}` 
+      : `\nPCP NETWORK STATUS: ${pcpNetwork}`;
+    const noteBody = [
+      "═══════════════════════════════════",
+      "  LIVEWISE LEAD SCRUB REPORT",
+      "═══════════════════════════════════",
+      `Scrub Date:    ${new Date().toLocaleDateString()}`,
+      `Lead Date:     ${lead.leadDate||"—"}`,
+      `Agent:         ${agentName}${agentPhone?" · "+agentPhone:""}`,
+      `File:          ${state.fileName}`,
+      "",
+      "── ENROLLMENT STATUS ──────────────",
+      `Status:        ${lead.status}`,
+      `GHL Tag:       ${lead.tag}`,
+      `Pipeline:      ${lead.ghlStage}`,
+      "",
+      "── ENROLLMENT STRATEGY ────────────",
+      lead.enrollStrategy||"—",
+      "",
+      "── MEMBER DETAILS ─────────────────",
+      `Medi-Cal #:    ${lead.mediCalNumber}`,
+      `MBI:           ${lead.hasMBI ? lead.mbi : "⚠️ PENDING — Humana DSNP lookup required"}`,
+      `DOB:           ${lead.dob}`,
+      `Language:      ${lead.language||"—"}`,
+      "",
+      "── PCP & NETWORK ──────────────────",
+      `PCP Name:      ${lead.pcpName||"—"}`,
+      `IPA/Network:   ${lead.ipa||"—"}`,
+      pcpVerifyLineNote,
+      "",
+      lead.hasMBI ? "" : "── ACTION REQUIRED ────────────────\n⏳ MBI LOOKUP NEEDED:\n   Log into Humana DSNP tool\n   Medi-Cal #: " + lead.mediCalNumber + "\n   DOB: " + lead.dob,
+      "═══════════════════════════════════",
+    ].filter(l => l !== null).join("\n");
+
+    // ── ROUTE A: Make.com GHL webhook (preferred — works from any device, no CORS) ──
+    if (state.makeGhlWebhookUrl) {
+      const webhookPayload = {
+        firstName: lead.firstName||"", lastName: lead.lastName||"",
+        phone: lead.mobile||lead.phone||"",
+        address1: lead.address||"", city: lead.city||"", state: lead.state||"", postalCode: lead.zip||"",
+        source: lead.leadSource||"LA Care DSNP Leads",
+        tags: [lead.tag, `Lead-${lead.leadDate||"Unknown"}`, lead.language, lead.clientProduct||"Prospect"].filter(Boolean).join(","),
+        medi_cal_number: lead.mediCalNumber||"", mbi: lead.mbi||"",
+        date_of_birth: lead.dob||"", pcp_name: lead.pcpName||"",
+        ipa_network: lead.ipa||"", pcp_network_status: pcpNetwork,
+        scrub_status: lead.status||"", lead_date: lead.leadDate||"",
+        assigned_agent: agentName||"", agent_phone: agentPhone||"", agent_email: agentEmail||"",
+        pcp_verification: vText||"", lead_source: lead.leadSource||"LA Care Lead",
+        client_product: lead.clientProduct||"Prospect",
+        note: noteBody,
+        locationId: ag?.ghlLocationId||"",
+        agentApiKey: ag?.ghlApiKey||"",
+      };
+      const makeRes = await fetch(state.makeGhlWebhookUrl, {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify(webhookPayload),
+      });
+      if (!makeRes.ok) throw new Error(`Make.com webhook error ${makeRes.status} — check your scenario is turned ON`);
+      setState(s => ({ ghlStatus:{...s.ghlStatus,[lead.id]:{status:"success",msg:"✓ Sent via Make.com → GHL"}} }));
+      return;
+    }
+
+    // ── ROUTE B: Direct GHL API (requires web server — won't work from file://) ──
+    // GHL v1 customField must be an array of {id, field_value} objects
+    const customFields = [
+      { id:"medi_cal_number",    field_value: lead.mediCalNumber||"" },
+      { id:"mbi",                field_value: lead.mbi||"" },
+      { id:"date_of_birth",      field_value: lead.dob||"" },
+      { id:"pcp_name",           field_value: lead.pcpName||"" },
+      { id:"ipa_network",        field_value: lead.ipa||"" },
+      { id:"pcp_network_status", field_value: pcpNetwork },
+      { id:"scrub_status",       field_value: lead.status||"" },
+      { id:"lead_date",          field_value: lead.leadDate||"" },
+      { id:"assigned_agent",     field_value: agentName||"" },
+      { id:"agent_phone",        field_value: agentPhone||"" },
+      { id:"agent_email",        field_value: agentEmail||"" },
+      { id:"pcp_verification",   field_value: vText||"" },
+      { id:"lead_source",        field_value: lead.leadSource||"LA Care Lead" },
+      { id:"client_product",     field_value: lead.clientProduct||"Prospect" },
+    ].filter(f => f.field_value !== "");
+
+    const payload = {
+      firstName:   lead.firstName   || undefined,
+      lastName:    lead.lastName    || undefined,
+      phone:       lead.mobile || lead.phone || undefined,
+      address1:    lead.address     || undefined,
+      city:        lead.city        || undefined,
+      state:       lead.state       || undefined,
+      postalCode:  lead.zip         || undefined,
+      source:      lead.leadSource  || "LA Care DSNP Leads",
+      tags:        [lead.tag, `Lead-${lead.leadDate||"Unknown"}`, lead.language, lead.clientProduct||"Prospect"].filter(Boolean),
+      customField: customFields,
+    };
+
+    // Remove all top-level undefined values
+    Object.keys(payload).forEach(k => { if (payload[k] === undefined) delete payload[k]; });
+
+    let res;
+    try {
+      res = await fetch("https://rest.gohighlevel.com/v1/contacts/", {
+        method:"POST",
+        headers:{
+          "Content-Type":"application/json",
+          "Authorization":`Bearer ${ag.ghlApiKey}`,
+        },
+        body:JSON.stringify(payload),
+      });
+    } catch(netErr) {
+      // Network/CORS error — give actionable diagnosis
+      throw new Error(
+        `CORS blocked — GHL's API won't accept requests from a local file.\n\nTwo fixes:\n1. Go to netlify.com/drop → drag this HTML file → open the Netlify URL instead\n2. Set up the Make.com GHL webhook in ⚙️ Settings (recommended — works from any device)`
+      );
+    }
+
+    if (!res.ok) {
+      let errDetail = `HTTP ${res.status}`;
+      try {
+        const errBody = await res.json();
+        errDetail = errBody.message || errBody.error || JSON.stringify(errBody);
+      } catch(e) {}
+      // 401 = bad API key, 422 = validation error (wrong field format), 400 = bad request
+      const hint = res.status===401
+        ? " — API key is invalid or expired. Re-generate in GHL → Settings → Integrations → Private Integrations."
+        : res.status===422
+          ? " — Validation error. Custom field IDs in the bot may not match your GHL account field keys."
+          : res.status===400
+            ? " — Bad request. Check that required fields (firstName, lastName) are present in the lead."
+            : "";
+      throw new Error(`GHL API error: ${errDetail}${hint}`);
+    }
+
+    const data = await res.json();
+    const contactId = data.contact?.id;
+
+    // ── STEP 2: Post scrub summary as Internal Note ───────────────
+    if (contactId) {
+      setState(s => ({ ghlStatus:{...s.ghlStatus,[lead.id]:{status:"pushing",msg:"Adding internal comment…"}} }));
+      await fetch(`https://rest.gohighlevel.com/v1/contacts/${contactId}/notes/`, {
+        method:"POST",
+        headers:{"Content-Type":"application/json","Authorization":`Bearer ${ag.ghlApiKey}`},
+        body:JSON.stringify({ body: noteBody }),
+      }).catch(() => {}); // note failure is non-fatal — contact was already created
+    }
+
+    setState(s => ({ ghlStatus:{...s.ghlStatus,[lead.id]:{status:"success",msg:"✓ In GHL + Note added"}} }));
+  } catch(err) {
+    setState(s => ({ ghlStatus:{...s.ghlStatus,[lead.id]:{status:"error",msg:`✗ ${err.message}`}} }));
+    // Show full error in alert for CORS/setup issues since they need action
+    if (err.message.includes("CORS")||err.message.includes("Network blocked")) alert(err.message);
+  }
+}
+
+async function pushAllToGHL() {
+  const ag = agent();
+  if (!ag?.ghlApiKey && !state.makeGhlWebhookUrl) { alert(`GHL not configured. Set API key or Make.com GHL webhook in ⚙️ Settings.`); return; }
+  setState({ pushingAll:true });
+  const eligible = state.leads.filter(l => !state.ghlStatus[l.id]||state.ghlStatus[l.id].status==="error");
+  for (const lead of eligible) {
+    await pushLeadToGHL(lead);
+    await new Promise(r=>setTimeout(r,320));
+  }
+  setState({ pushingAll:false });
+}
+
+// ─────────────────────────────────────────────────────────────────
+// AI ANALYSIS
+// ─────────────────────────────────────────────────────────────────
+async function runAI(lead) {
+  setState(s => ({ aiLoading:{...s.aiLoading,[lead.id]:true} }));
+  const ag = agent();
+  const veri = lead.pcpVerification;
+  const pcpContext = veri
+    ? `PCP Verification Result: ${veri.message}${veri.match?` (Matched: ${veri.match.name}, ${veri.match.specialty||"PCP"})`:""}` 
+    : "PCP not yet verified against LA Care directory";
+  try {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({
+        model:"claude-sonnet-4-20250514", max_tokens:800,
+        messages:[{role:"user", content:
+`You are a Medicare insurance enrollment specialist for LiveWise Insurance Services. Agent: ${ag?.name||"Dennis Gibbs"}.
+
+ENROLLMENT PHILOSOPHY:
+- Goal is to sign every lead up, ideally with LA Care DSNP
+- If PCP is IN LA Care network → enroll with LA Care
+- If PCP is NOT in LA Care network → first try to find a nearby LA Care PCP they can switch to. If they won't switch → find another Medicare Advantage carrier that includes their doctor (Anthem, Molina, SCAN, etc.)
+- If PCP is a DHS/LA County facility → that facility doesn't accept MA plans, but the MEMBER is still eligible. Find an alternative MA carrier in their area.
+- No PCP assigned → great opportunity to help them choose an in-network LA Care PCP during enrollment
+
+Lead: ${lead.firstName} ${lead.lastName}, Age ${lead.age}, ${lead.language} speaker
+Medi-Cal #: ${lead.mediCalNumber} | MBI: ${lead.mbi||"NOT ON FILE"} | DOB: ${lead.dob}
+PCP: ${lead.pcpName||"None assigned"} | IPA: ${lead.ipa} | City: ${lead.city} ${lead.zip||""}
+PCP Network Status: ${lead.pcpNetworkLabel||"Not yet verified"}
+${pcpContext}
+Enrollment Status: ${lead.status}
+Strategy: ${lead.enrollStrategy||"—"}
+
+Respond EXACTLY in this format:
+
+ENROLLMENT PATH
+[1-2 sentences: which plan/carrier to pursue and why, based on PCP status]
+
+TALKING POINTS
+• [Point 1 — personalized to their situation]
+• [Point 2 — address the PCP specifically]
+• [Point 3 — language/age appropriate]
+
+NEXT ACTION
+[One specific step the agent should take right now]
+
+WATCH FOR
+[Risk or compliance flag, or "None identified"]`
+        }]
+      })
+    });
+    const data = await res.json();
+    setState(s => ({ aiAnalysis:{...s.aiAnalysis,[lead.id]:data.content?.[0]?.text||"Analysis unavailable."} }));
+  } catch(e) {
+    setState(s => ({ aiAnalysis:{...s.aiAnalysis,[lead.id]:"AI unavailable — check internet connection."} }));
+  }
+  setState(s => ({ aiLoading:{...s.aiLoading,[lead.id]:false} }));
+}
+
+// ─────────────────────────────────────────────────────────────────
+// SLACK SUMMARY  (copy-paste OR direct via Make.com webhook)
+// ─────────────────────────────────────────────────────────────────
+function buildSlackText() {
+  const ag = agent();
+  if (!ag) return "";
+  const leads = state.leads;
+  const t   = leads.length;
+  const r   = leads.filter(l=>l.ghlStage==="Ready to Contact").length;
+  const d   = leads.filter(l=>l.isDHS).length;
+  const m   = leads.filter(l=>!l.hasMBI&&!l.isDHS).length;
+  const np  = leads.filter(l=>l.noPCP&&!l.isDHS).length;
+  const pushed   = Object.values(state.ghlStatus).filter(s=>s.status==="success").length;
+  const verified = leads.filter(l=>l.pcpVerification?.status==="confirmed_medicare").length;
+  const oon      = leads.filter(l=>l.pcpVerification?.status==="not_found").length;
+  const tags = [...new Set(leads.map(l=>l.tag))].map(t=>`• ${t}: ${leads.filter(l=>l.tag===t).length}`).join("\n");
+  const day = new Date().toLocaleDateString("en-US",{weekday:"long",month:"long",day:"numeric"});
+  const pcpLine = verified>0||oon>0 ? `\n• ✅ PCP Verified In-Network: *${verified}*\n• ❌ PCP Not Found/OON: *${oon}*` : "";
+  return `📋 *LA Care Lead Scrub Complete — ${day}*
+> File: ${state.fileName}
+> Agent: *${ag.name}*
+
+*Summary:*
+• Total Leads: *${t}*
+• ✅ Ready to Contact: *${r}*
+• 💡 No PCP — Opportunities: *${np}*
+• ⏳ MBI Lookup Needed: *${m}*
+• 🚫 DHS Disqualified: *${d}*${pcpLine}${pushed>0?`\n• 📥 Pushed to GHL: *${pushed}*`:""}
+
+*GHL Tags Applied:*
+${tags}
+
+${ag.slackHandle} — *${r} leads are ready to call now.*${m>0?`\n@VA — ${m} leads need Humana DSNP MBI lookup.`:""}`;
+}
+
+async function generateSlack() {
+  const text = buildSlackText();
+  if (!text) return;
+  // If Make.com webhook is configured → post directly
+  if (state.makeWebhookUrl) {
+    setState({ slackSending:true, slackSent:false, slackText:text });
+    try {
+      await fetch(state.makeWebhookUrl, {
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body: JSON.stringify({ text, channel: "#livewise-leads", agent: agent()?.name, fileName: state.fileName }),
+      });
+      setState({ slackSending:false, slackSent:true });
+      setTimeout(() => setState({ slackSent:false }), 4000);
+    } catch(e) {
+      setState({ slackSending:false });
+      alert("Make.com webhook failed — check the URL in Settings. Showing copy-paste fallback.");
+    }
+  } else {
+    // Fallback: show copy-paste text
+    setState({ slackText:text, slackSending:false });
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────
+// STYLE HELPERS
+// ─────────────────────────────────────────────────────────────────
+const STATUS_STYLES = {
+  "LA County Facility — Alt Carrier":    {bg:"#FEF3C7",tx:"#92400E",bd:"#FDE68A"},
+  "Turning 65 — ICEP Opportunity":       {bg:"#FDF4FF",tx:"#6B21A8",bd:"#E9D5FF"},
+  "Medicare Not Yet Active":             {bg:"#FEE2E2",tx:"#991B1B",bd:"#FECACA"},
+  "Has Medicare — Run MBI Lookup":       {bg:"#FEF9C3",tx:"#713F12",bd:"#FDE68A"},
+  "Ready to Contact":                    {bg:"#DCFCE7",tx:"#166534",bd:"#BBF7D0"},
+  "Ready — Ask Medicare PCP on Call":    {bg:"#D1FAE5",tx:"#065F46",bd:"#A7F3D0"},
+  "MBI Lookup Needed":                   {bg:"#FEF9C3",tx:"#713F12",bd:"#FDE68A"},
+  "MBI Needed — Medicare PCP Unknown":   {bg:"#FEF9C3",tx:"#713F12",bd:"#FDE68A"},
+};
+const ss = s => STATUS_STYLES[s]||{bg:"#F3F4F6",tx:"#374151",bd:"#E5E7EB"};
+
+const PCP_STYLE = {
+  confirmed_medicare:  {bg:"#DCFCE7",tx:"#166534",icon:"✅"},
+  lacare_not_medicare: {bg:"#FEF3C7",tx:"#92400E",icon:"⚠️"},
+  found_unconfirmed:   {bg:"#DBEAFE",tx:"#1E40AF",icon:"🔍"},
+  not_found:           {bg:"#FEE2E2",tx:"#991B1B",icon:"❌"},
+  timeout:             {bg:"#F3F4F6",tx:"#6B7280",icon:"⏱"},
+  cors_error:          {bg:"#F3F4F6",tx:"#6B7280",icon:"🔒"},
+  error:               {bg:"#FEE2E2",tx:"#991B1B",icon:"⚠️"},
+  no_name:             {bg:"#F3F4F6",tx:"#9CA3AF",icon:"—"},
+};
+
+function styleStr(obj) { return Object.entries(obj).map(([k,v])=>`${k.replace(/[A-Z]/g,c=>'-'+c.toLowerCase())}:${v}`).join(';'); }
+
+// ─────────────────────────────────────────────────────────────────
+// RENDER
+// ─────────────────────────────────────────────────────────────────
+function render() {
+  const app = document.getElementById("app");
+  if (state.view === "upload")  { app.innerHTML = renderUpload(); attachUploadEvents(); }
+  else if (state.view === "detail") { app.innerHTML = renderDetail(); attachDetailEvents(); }
+  else                          { app.innerHTML = renderResults(); attachResultsEvents(); }
+}
+
+// ── UPLOAD ──────────────────────────────────────────────────────
+function renderUpload() {
+  return `
+<div style="min-height:100vh;background:linear-gradient(160deg,#0A1E3C 0%,#1B4F8A 60%,#2563EB 100%);display:flex;align-items:center;justify-content:center;padding:24px;">
+  ${state.settingsOpen ? renderSettingsModal() : ""}
+  <div style="width:100%;max-width:580px;">
+    <div style="text-align:center;margin-bottom:28px;">
+      <div style="font-size:52px;margin-bottom:10px;">🔍</div>
+      <div style="color:white;font-size:26px;font-weight:bold;letter-spacing:-0.5px;">LiveWise Lead Scrubbing Bot</div>
+      <div style="color:rgba(255,255,255,0.5);font-size:12px;margin-top:5px;">v4 · Dennis & Lorenzo · LA Care FHIR PCP Verification</div>
+    </div>
+    <div style="display:flex;justify-content:center;gap:10px;margin-bottom:22px;">
+      ${Object.values(AGENTS).map(ag=>`
+        <div style="background:rgba(255,255,255,0.1);border-radius:24px;padding:6px 14px;display:flex;align-items:center;gap:8px;">
+          <div style="width:22px;height:22px;border-radius:50%;background:${ag.color};display:flex;align-items:center;justify-content:center;color:white;font-weight:bold;font-size:10px;">${ag.name[0]}</div>
+          <span style="color:white;font-size:12px;font-weight:600;">${ag.name.split(" ")[0]}</span>
+          ${ag.ghlApiKey||AGENTS[ag.id]?.ghlApiKey?'<span style="color:#6EE7B7;font-size:9px;">● GHL</span>':'<span style="color:#FCD34D;font-size:9px;">○ Key Needed</span>'}
+        </div>`).join("")}
+    </div>
+    <div id="drop-zone" style="background:rgba(255,255,255,0.08);border:3px dashed rgba(255,255,255,0.35);border-radius:16px;padding:44px 30px;text-align:center;cursor:pointer;transition:all .18s;">
+      <div style="font-size:52px;margin-bottom:12px;">📊</div>
+      <div style="color:white;font-size:18px;font-weight:bold;margin-bottom:8px;">Drop your .xlsx lead file here</div>
+      <div style="color:rgba(255,255,255,0.45);font-size:12px;margin-bottom:18px;">Dennis's or Lorenzo's file — agent auto-detected from filename</div>
+      <div style="display:inline-block;background:white;color:#1B4F8A;border-radius:8px;padding:11px 28px;font-weight:bold;font-size:14px;">Browse File</div>
+      <input id="file-input" type="file" accept=".xlsx,.xls" style="display:none;" />
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:8px;margin-top:16px;">
+      ${[["🚫","DHS Auto-Flag"],["🔍","Live PCP Verify"],["📥","GHL Push"],["🤖","AI Talking Points"]].map(([i,l])=>`
+        <div style="background:rgba(255,255,255,0.08);border-radius:9px;padding:10px 8px;text-align:center;">
+          <div style="font-size:20px;margin-bottom:4px;">${i}</div>
+          <div style="color:white;font-weight:600;font-size:10px;">${l}</div>
+        </div>`).join("")}
+    </div>
+    <div style="display:flex;justify-content:center;margin-top:14px;">
+      <button id="btn-settings-upload" class="btn" style="background:rgba(255,255,255,0.12);color:rgba(255,255,255,0.75);border:1px solid rgba(255,255,255,0.25);padding:7px 16px;font-size:11px;">⚙️ Settings & API Keys</button>
+    </div>
+    <div style="text-align:center;color:rgba(255,255,255,0.2);font-size:9px;margin-top:10px;">Files processed entirely in your browser — no data uploaded.</div>
+  </div>
+</div>`;
+}
+
+function attachUploadEvents() {
+  const dz = document.getElementById("drop-zone");
+  const fi = document.getElementById("file-input");
+  if (dz) {
+    dz.addEventListener("click", e => {
+      // Only open file dialog if settings button was NOT clicked
+      if (!e.target.closest("#btn-settings-upload")) fi.click();
+    });
+    dz.addEventListener("dragover", e => { e.preventDefault(); dz.style.background="rgba(255,255,255,0.2)"; dz.style.borderColor="white"; });
+    dz.addEventListener("dragleave", () => { dz.style.background="rgba(255,255,255,0.08)"; dz.style.borderColor="rgba(255,255,255,0.35)"; });
+    dz.addEventListener("drop", e => { e.preventDefault(); dz.style.background="rgba(255,255,255,0.08)"; dz.style.borderColor="rgba(255,255,255,0.35)"; const f=e.dataTransfer.files[0]; if(f)processFile(f); });
+  }
+  if (fi) fi.addEventListener("change", e => { if(e.target.files[0]) processFile(e.target.files[0]); });
+  document.getElementById("btn-settings-upload")?.addEventListener("click", e => { e.stopPropagation(); setState({settingsOpen:true}); });
+  attachModalEvents();
+}
+
+// ── SETTINGS MODAL ───────────────────────────────────────────────
+function renderSettingsModal() {
+  const lo = AGENTS.lorenzo;
+  return `
+<div class="modal-overlay" id="settings-modal">
+  <div style="background:white;border-radius:14px;padding:26px;width:100%;max-width:520px;box-shadow:0 20px 60px rgba(0,0,0,.3);max-height:90vh;overflow-y:auto;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;">
+      <div style="font-weight:bold;font-size:16px;color:#1B4F8A;">⚙️ Agent Settings & GHL API Keys</div>
+      <button id="btn-close-settings" class="btn" style="background:#F3F4F6;padding:4px 10px;font-size:13px;">✕</button>
+    </div>
+    <div style="border:2px solid #DBEAFE;border-radius:10px;padding:14px;margin-bottom:12px;">
+      <div style="font-weight:bold;color:#1B4F8A;margin-bottom:8px;font-size:13px;"><span style="background:#1B4F8A;color:white;border-radius:20px;padding:2px 9px;font-size:10px;margin-right:8px;">Dennis</span>Dennis Gibbs · LiveWise Insurance</div>
+      ${[["Email","dennis@livewiseinsurance.com"],["Location ID","MvmH029dWkvSeJV9Dg0f"],["API Key","pit-91afbff5-••••"]].map(([k,v])=>`
+      <div style="display:flex;gap:8px;margin-bottom:5px;align-items:center;font-size:11px;">
+        <span style="color:#9CA3AF;min-width:80px;">${k}</span>
+        <span style="font-family:monospace;background:#F0F9FF;border-radius:4px;padding:3px 8px;flex:1;">${v}</span>
+        <span style="color:#16A34A;">✓</span>
+      </div>`).join("")}
+      <div style="background:#EFF6FF;border-radius:6px;padding:7px;font-size:10px;color:#1E40AF;margin-top:4px;">✅ Pre-configured and ready to push to GHL.</div>
+    </div>
+    <div style="border:2px solid ${lo.ghlApiKey?"#D1FAE5":"#FEF3C7"};border-radius:10px;padding:14px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <div style="font-weight:bold;color:#065F46;font-size:13px;"><span style="background:#065F46;color:white;border-radius:20px;padding:2px 9px;font-size:10px;margin-right:8px;">Lorenzo</span>Lorenzo Martinez · Lomar</div>
+        ${!lo.ghlApiKey?'<span style="background:#FEF3C7;color:#92400E;border-radius:4px;padding:2px 8px;font-size:10px;">API Key Needed</span>':'<span style="background:#D1FAE5;color:#065F46;border-radius:4px;padding:2px 8px;font-size:10px;">✓ GHL Ready</span>'}
+      </div>
+      <div style="font-size:11px;display:flex;gap:8px;margin-bottom:6px;align-items:center;">
+        <span style="color:#9CA3AF;min-width:80px;">Location ID</span>
+        <span style="font-family:monospace;background:#F0FDF4;border-radius:4px;padding:3px 8px;flex:1;">qexsJWWTyyUsZ7BMtMNy</span><span style="color:#16A34A;">✓</span>
+      </div>
+      <div style="font-size:11px;display:flex;gap:8px;margin-bottom:6px;align-items:center;">
+        <span style="color:#9CA3AF;min-width:80px;">Phone</span>
+        <input id="lorenzo-phone" value="${state.lorenzoPatch.phone||lo.phone||'(213)-868-3092'}" placeholder="(213)-868-3092" style="font-family:monospace;font-size:11px;border:1.5px solid #D1FAE5;border-radius:4px;padding:3px 8px;flex:1;" />
+      </div>
+      <div style="font-size:11px;display:flex;gap:8px;margin-bottom:8px;align-items:center;">
+        <span style="color:#9CA3AF;min-width:80px;">API Key</span>
+        <input id="lorenzo-apikey" value="${state.lorenzoPatch.apiKey||lo.ghlApiKey}" placeholder="pit-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" style="font-family:monospace;font-size:11px;border:1.5px solid ${lo.ghlApiKey?"#D1FAE5":"#FDE68A"};border-radius:4px;padding:3px 8px;flex:1;" />
+      </div>
+      <button id="btn-save-lorenzo" class="btn" style="width:100%;background:#065F46;color:white;padding:9px;font-size:13px;margin-top:2px;">💾 Save Lorenzo's Info</button>
+      ${!lo.ghlApiKey?'<div style="font-size:10px;color:#92400E;margin-top:6px;background:#FFFBEB;border-radius:5px;padding:7px;">💡 GHL: Settings → Integrations → API Key → Create/Copy</div>':""}
+    </div>
+    <div style="border:2px solid ${state.makeGhlWebhookUrl?"#D1FAE5":"#FEF3C7"};border-radius:10px;padding:14px;margin-top:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <div style="font-weight:bold;font-size:13px;color:#FF6B2C;">📥 GHL — Make.com Webhook</div>
+        ${state.makeGhlWebhookUrl
+          ? '<span style="background:#D1FAE5;color:#065F46;border-radius:4px;padding:2px 8px;font-size:10px;">✓ Connected — CORS bypass active</span>'
+          : '<span style="background:#FEF3C7;color:#92400E;border-radius:4px;padding:2px 8px;font-size:10px;">Not set — direct API (CORS issues)</span>'}
+      </div>
+      <div style="font-size:10px;color:#6B7280;margin-bottom:8px;">Routes GHL pushes through Make.com — works from any device, no CORS issues. <strong>Recommended over direct API.</strong></div>
+      <div style="display:flex;gap:6px;margin-bottom:8px;">
+        <input id="make-ghl-webhook-input" value="${state.makeGhlWebhookUrl}" placeholder="https://hook.us2.make.com/xxxxxxxxxxxxxxxx" style="font-family:monospace;font-size:10px;border:1.5px solid ${state.makeGhlWebhookUrl?"#D1FAE5":"#FDE68A"};border-radius:4px;padding:5px 8px;flex:1;" />
+      </div>
+      <button id="btn-save-make-ghl" class="btn" style="width:100%;background:#FF6B2C;color:white;padding:8px;font-size:12px;">💾 Save GHL Webhook URL</button>
+      ${state.makeGhlWebhookUrl?'<button id="btn-clear-make-ghl" class="btn" style="width:100%;background:#F3F4F6;color:#6B7280;padding:6px;font-size:11px;margin-top:5px;">✕ Remove GHL Webhook</button>':""}
+      <div style="font-size:9px;color:#9CA3AF;margin-top:7px;line-height:1.6;">
+        Setup: Make.com → New Scenario → Webhooks (Custom webhook) → Copy URL → Paste above.<br>
+        Add GHL "Create/Update Contact" module → map fields from webhook data → Add GHL "Create Note" module → map {{note}} field.
+      </div>
+    </div>
+    <div style="border:2px solid ${state.makeWebhookUrl?"#D1FAE5":"#E5E7EB"};border-radius:10px;padding:14px;margin-top:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <div style="font-weight:bold;font-size:13px;color:#4A154B;">📣 Slack — Make.com Webhook</div>
+        ${state.makeWebhookUrl
+          ? '<span style="background:#D1FAE5;color:#065F46;border-radius:4px;padding:2px 8px;font-size:10px;">✓ Connected</span>'
+          : '<span style="background:#F3F4F6;color:#6B7280;border-radius:4px;padding:2px 8px;font-size:10px;">Not set — using copy/paste</span>'}
+      </div>
+      <div style="font-size:10px;color:#6B7280;margin-bottom:8px;">Paste your Make.com webhook URL below. Once set, the 📣 Slack button posts directly to your #livewise-leads channel — no copy/paste needed.</div>
+      <div style="display:flex;gap:6px;margin-bottom:8px;">
+        <input id="make-webhook-input" value="${state.makeWebhookUrl}" placeholder="https://hook.us2.make.com/xxxxxxxxxxxxxxxx" style="font-family:monospace;font-size:10px;border:1.5px solid #E5E7EB;border-radius:4px;padding:5px 8px;flex:1;" />
+      </div>
+      <button id="btn-save-make" class="btn" style="width:100%;background:#4A154B;color:white;padding:8px;font-size:12px;">💾 Save Webhook URL</button>
+      ${state.makeWebhookUrl?'<button id="btn-clear-make" class="btn" style="width:100%;background:#F3F4F6;color:#6B7280;padding:6px;font-size:11px;margin-top:5px;">✕ Remove Webhook</button>':""}
+      <div style="font-size:9px;color:#9CA3AF;margin-top:7px;line-height:1.5;">Setup: Make.com → New Scenario → Webhook trigger → Copy URL → Paste above. Add a Slack "Send Message" step pointing to #livewise-leads.</div>
+    </div>
+    <div style="margin-top:12px;background:#F0FDF4;border-radius:8px;padding:10px;">
+      <div style="font-weight:bold;font-size:11px;color:#166534;margin-bottom:4px;">🔍 LA Care FHIR API — Provider Directory</div>
+      <div style="font-size:10px;color:#166534;">Public endpoint · No login required · Updated weekly by LA Care</div>
+      <div style="font-family:monospace;font-size:9px;color:#6B7280;margin-top:3px;word-break:break-all;">https://us107.ir4.edifecscloud.com/lac/fhir/pd/R4</div>
+    </div>
+  </div>
+</div>`;
+}
+
+function attachModalEvents() {
+  document.getElementById("btn-close-settings")?.addEventListener("click", () => setState({settingsOpen:false}));
+  document.getElementById("btn-save-lorenzo")?.addEventListener("click", () => {
+    const apiKey = document.getElementById("lorenzo-apikey")?.value?.trim()||"";
+    const phone  = document.getElementById("lorenzo-phone")?.value?.trim()||"";
+    if (apiKey) { AGENTS.lorenzo.ghlApiKey = apiKey; localStorage.setItem("lorenzo_api_key",apiKey); }
+    if (phone)  { AGENTS.lorenzo.phone = phone; }
+    setState({settingsOpen:false, lorenzoPatch:{apiKey:"",phone:""}});
+  });
+  document.getElementById("btn-save-make-ghl")?.addEventListener("click", () => {
+    const url = document.getElementById("make-ghl-webhook-input")?.value?.trim()||"";
+    localStorage.setItem("make_ghl_webhook_url", url);
+    setState({settingsOpen:false, makeGhlWebhookUrl:url});
+  });
+  document.getElementById("btn-clear-make-ghl")?.addEventListener("click", () => {
+    localStorage.removeItem("make_ghl_webhook_url");
+    setState({makeGhlWebhookUrl:""});
+  });
+  document.getElementById("btn-save-make")?.addEventListener("click", () => {
+    const url = document.getElementById("make-webhook-input")?.value?.trim()||"";
+    localStorage.setItem("make_webhook_url", url);
+    setState({settingsOpen:false, makeWebhookUrl:url});
+  });
+  document.getElementById("btn-clear-make")?.addEventListener("click", () => {
+    localStorage.removeItem("make_webhook_url");
+    setState({makeWebhookUrl:""});
+  });
+  document.getElementById("settings-modal")?.addEventListener("click", e => { if (e.target.id==="settings-modal") setState({settingsOpen:false}); });
+}
+
+// ── AGENT PICKER MODAL ───────────────────────────────────────────
+function renderAgentPickerModal() {
+  return `
+<div class="modal-overlay" id="agent-picker-modal">
+  <div style="background:white;border-radius:14px;padding:26px;width:100%;max-width:400px;box-shadow:0 20px 60px rgba(0,0,0,.3);">
+    <div style="font-weight:bold;font-size:16px;color:#1B4F8A;margin-bottom:5px;">Who is this file for?</div>
+    <div style="font-size:12px;color:#6B7280;margin-bottom:18px;">Agent name not found in filename. Please select one:</div>
+    ${Object.values(AGENTS).map(ag=>`
+    <button id="pick-${ag.id}" class="btn" style="width:100%;display:flex;align-items:center;gap:12px;background:#F9FAFB;border:2px solid ${ag.color}30;padding:13px 16px;margin-bottom:8px;text-align:left;border-radius:10px;">
+      <div style="width:40px;height:40px;border-radius:50%;background:${ag.color};display:flex;align-items:center;justify-content:center;color:white;font-weight:bold;font-size:15px;flex-shrink:0;">${ag.name[0]}</div>
+      <div><div style="font-weight:bold;color:${ag.color};font-size:13px;">${ag.name}</div><div style="font-size:11px;color:#6B7280;">${ag.company} · ${ag.email}</div></div>
+    </button>`).join("")}
+  </div>
+</div>`;
+}
+
+// ── RESULTS VIEW ─────────────────────────────────────────────────
+function renderResults() {
+  const ag = agent();
+  const leads = state.leads;
+  const cnts = {
+    all:     leads.length,
+    ready:   leads.filter(l=>l.ghlStage==="Ready to Contact").length,
+    mbi:     leads.filter(l=>!l.hasMBI&&!l.isDHS).length,
+    icep:    leads.filter(l=>l.isTurning65).length,
+    review:  leads.filter(l=>l.ghlStage==="Needs Review"&&!l.isDHS).length,
+    dhs:     leads.filter(l=>l.isDHS).length,
+  };
+  const pushedCount   = Object.values(state.ghlStatus).filter(s=>s.status==="success").length;
+  const verifiedCount = leads.filter(l=>l.pcpVerification?.status==="confirmed_medicare").length;
+  const oonCount      = leads.filter(l=>l.pcpVerification?.status==="not_found").length;
+  const warnCount     = leads.filter(l=>["lacare_not_medicare","found_unconfirmed"].includes(l.pcpVerification?.status)).length;
+  const verifiableLeads = leads.filter(l=>!l.isDHS&&!l.mbiWithheld&&!l.pcpUnknown&&l.pcpName);
+  const alreadyVerified = verifiableLeads.filter(l=>l.pcpVerification&&l.pcpVerification.status!=="error"&&l.pcpVerification.status!=="timeout");
+  const batchBtnLabel = state.batchVerifying
+    ? `⏳ Verifying ${state.batchProgress.done}/${state.batchProgress.total}…`
+    : alreadyVerified.length >= verifiableLeads.length && verifiableLeads.length > 0
+      ? "🔄 Re-verify All PCPs"
+      : `🔍 Verify All PCPs (${verifiableLeads.length})`;
+
+  const fLeads = leads.filter(l =>
+    state.filter==="all" ||
+    (state.filter==="ready"  && l.ghlStage==="Ready to Contact") ||
+    (state.filter==="dhs"    && l.isDHS) ||
+    (state.filter==="mbi"    && !l.hasMBI&&!l.isDHS) ||
+    (state.filter==="icep"   && l.isTurning65) ||
+    (state.filter==="review" && l.ghlStage==="Needs Review"&&!l.isDHS)
+  );
+
+  return `
+<div style="min-height:100vh;background:#EEF2F7;padding:12px;">
+  ${state.agentPickerOpen ? renderAgentPickerModal() : ""}
+  ${state.settingsOpen ? renderSettingsModal() : ""}
+
+  <!-- HEADER -->
+  <div style="background:linear-gradient(90deg,${ag?.color||"#1B4F8A"},#2563EB);border-radius:10px;padding:12px 16px;margin-bottom:11px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+    <div>
+      <div style="color:white;font-weight:bold;font-size:15px;">🔍 LiveWise Lead Scrubbing Bot</div>
+      <div style="color:rgba(255,255,255,0.6);font-size:11px;margin-top:2px;">
+        ${leads.length} leads &nbsp;·&nbsp; <strong style="color:rgba(255,255,255,0.9);">${state.fileName}</strong>
+        ${ag?`<span style="margin-left:8px;background:rgba(255,255,255,0.18);border-radius:10px;padding:1px 8px;font-size:10px;">Agent: ${ag.name}</span>`:""}
+        ${pushedCount>0?`<span style="margin-left:5px;background:#16A34A;border-radius:10px;padding:1px 8px;font-size:10px;color:white;">✓ ${pushedCount} in GHL</span>`:""}
+        ${verifiedCount>0?`<span style="margin-left:5px;background:#065F46;border-radius:10px;padding:1px 8px;font-size:10px;color:white;">🏥 ${verifiedCount} verified</span>`:""}
+      </div>
+    </div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;">
+      ${verifiableLeads.length>0?`<button id="btn-batch-verify" class="btn" style="background:${state.batchVerifying?"#6B7280":"#1E40AF"};color:white;padding:7px 11px;font-size:10px;">${batchBtnLabel}</button>`:""}
+      ${ag?.ghlApiKey?`<button id="btn-push-all" class="btn" style="background:${state.pushingAll?"#9CA3AF":"#FF6B2C"};color:white;padding:7px 11px;font-size:10px;">${state.pushingAll?"⏳ Pushing…":"📥 Push All to GHL"}</button>`:""}
+      <button id="btn-slack" class="btn" style="background:${state.slackSent?"#16A34A":state.slackSending?"#6B7280":"#4A154B"};color:white;padding:7px 11px;font-size:10px;">${state.slackSent?"✅ Sent to Slack!":state.slackSending?"⏳ Sending…":state.makeWebhookUrl?"📣 Post to Slack":"📣 Slack Summary"}</button>
+      <button id="btn-settings-results" class="btn" style="background:rgba(255,255,255,0.15);color:white;border:1px solid rgba(255,255,255,0.3);padding:7px 9px;font-size:10px;">⚙️</button>
+      <button id="btn-new-file" class="btn" style="background:rgba(255,255,255,0.15);color:white;border:1px solid rgba(255,255,255,0.3);padding:7px 10px;font-size:10px;">📂 New File</button>
+    </div>
+  </div>
+
+  <!-- BATCH PROGRESS -->
+  ${state.batchVerifying?`
+  <div style="background:white;border-radius:8px;padding:10px 14px;margin-bottom:10px;border:2px solid #BFDBFE;">
+    <div style="display:flex;justify-content:space-between;margin-bottom:5px;">
+      <span style="font-size:12px;font-weight:bold;color:#1E40AF;">🔍 Checking PCPs against LA Care FHIR directory…</span>
+      <span style="font-size:12px;color:#1E40AF;">${state.batchProgress.done}/${state.batchProgress.total}</span>
+    </div>
+    <div style="background:#E5E7EB;border-radius:4px;height:7px;"><div class="progress-fill" style="background:#1E40AF;border-radius:4px;height:7px;width:${state.batchProgress.total?Math.round(state.batchProgress.done/state.batchProgress.total*100):0}%;"></div></div>
+  </div>`:""}
+
+  <!-- PCP SUMMARY CARDS -->
+  ${verifiedCount>0||oonCount>0?`
+  <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:10px;">
+    <div style="background:#DCFCE7;border-radius:8px;padding:8px 12px;display:flex;align-items:center;gap:10px;">
+      <div style="font-size:22px;">✅</div><div><div style="font-size:20px;font-weight:bold;color:#166534;line-height:1;">${verifiedCount}</div><div style="font-size:9px;font-weight:600;color:#166534;">Confirmed Medicare Plus</div></div>
+    </div>
+    <div style="background:#FEF3C7;border-radius:8px;padding:8px 12px;display:flex;align-items:center;gap:10px;">
+      <div style="font-size:22px;">⚠️</div><div><div style="font-size:20px;font-weight:bold;color:#92400E;line-height:1;">${warnCount}</div><div style="font-size:9px;font-weight:600;color:#92400E;">In LA Care, Verify Plan</div></div>
+    </div>
+    <div style="background:#FEE2E2;border-radius:8px;padding:8px 12px;display:flex;align-items:center;gap:10px;">
+      <div style="font-size:22px;">❌</div><div><div style="font-size:20px;font-weight:bold;color:#991B1B;line-height:1;">${oonCount}</div><div style="font-size:9px;font-weight:600;color:#991B1B;">Not Found / Out-of-Network</div></div>
+    </div>
+  </div>`:""}
+
+  <!-- FILTER CARDS -->
+  <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:7px;margin-bottom:11px;">
+    ${[["all","Total","#1B4F8A","#EFF6FF"],["ready","Ready to Call","#166534","#DCFCE7"],["icep","Turning 65","#6B21A8","#FDF4FF"],["mbi","MBI Needed","#713F12","#FEF9C3"],["review","Needs Review","#1E40AF","#DBEAFE"],["dhs","Alt Carrier","#92400E","#FEF3C7"]].map(([k,l,c,bg])=>`
+    <div data-filter="${k}" style="background:${state.filter===k?c:bg};color:${state.filter===k?"white":c};border-radius:8px;padding:8px 5px;text-align:center;cursor:pointer;border:2px solid ${state.filter===k?c:"transparent"};transition:all .12s;">
+      <div style="font-size:21px;font-weight:bold;line-height:1;">${cnts[k]}</div>
+      <div style="font-size:8px;font-weight:600;margin-top:3px;line-height:1.3;">${l}</div>
+    </div>`).join("")}
+  </div>
+
+  <!-- SLACK OUTPUT -->
+  ${state.slackText?`
+  <div style="background:white;border-radius:10px;padding:12px;margin-bottom:11px;border:2px solid #4A154B;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:7px;">
+      <div style="font-weight:bold;color:#4A154B;font-size:11px;">📣 Copy and paste into your #livewise-leads Slack channel</div>
+      <div style="display:flex;gap:5px;">
+        <button id="btn-copy-slack" class="btn" style="background:${state.copied["slack"]?"#16A34A":"#4A154B"};color:white;padding:3px 11px;font-size:10px;">${state.copied["slack"]?"✓ Copied!":"Copy"}</button>
+        <button id="btn-close-slack" class="btn" style="background:#F3F4F6;color:#6B7280;padding:3px 7px;font-size:10px;">✕</button>
+      </div>
+    </div>
+    <pre style="font-family:monospace;font-size:10px;color:#374151;background:#F9F0FF;border-radius:6px;padding:9px;line-height:1.6;">${state.slackText}</pre>
+  </div>`:""}
+
+  <!-- LEAD TABLE -->
+  <div style="background:white;border-radius:10px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.06);">
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr style="background:${ag?.color||"#1B4F8A"};">
+            ${["#","Name","Age · Lang","PCP","IPA","MBI","Status","PCP Verified","GHL","☀️",""].map(h=>`<th style="padding:8px 9px;text-align:left;font-size:9px;font-weight:bold;color:white;white-space:nowrap;">${h}</th>`).join("")}
+          </tr>
+        </thead>
+        <tbody>
+          ${fLeads.map((lead,i) => {
+            const sty = ss(lead.status);
+            const gs  = state.ghlStatus[lead.id];
+            const v   = lead.pcpVerification;
+            const vSty = v ? (PCP_STYLE[v.status]||PCP_STYLE.error) : null;
+            const isVerifying = state.pcpVerifying[lead.id];
+            let pcpCell = "";
+            if (lead.isDHS||lead.noPCP) pcpCell = `<span style="font-size:9px;color:#9CA3AF;">—</span>`;
+            else if (isVerifying) pcpCell = `<span style="font-size:9px;color:#1D4ED8;">⏳ Checking…</span>`;
+            else if (!v) pcpCell = `<button data-verifylead="${lead.id}" class="btn" style="background:#EFF6FF;color:#1D4ED8;border:1px solid #BFDBFE;border-radius:5px;padding:2px 7px;font-size:9px;">🔍 Verify</button>`;
+            else pcpCell = `<span style="background:${vSty.bg};color:${vSty.tx};border-radius:4px;padding:2px 6px;font-size:9px;font-weight:600;white-space:nowrap;">${vSty.icon} ${v.status==="confirmed_medicare"||v.status==="lacare_not_medicare"||v.status==="found_unconfirmed"?"In LA Care Network":v.status==="not_found"?"Not in LA Care Network":"?"}</span>`;
+            let ghlCell = "";
+            if (!gs&&ag?.ghlApiKey) ghlCell = `<button data-pushlead="${lead.id}" class="btn" style="background:#FF6B2C;color:white;border-radius:4px;padding:2px 7px;font-size:8px;">Push</button>`;
+            else if (gs?.status==="pushing") ghlCell = `<span style="font-size:9px;color:#FF6B2C;">⏳</span>`;
+            else if (gs?.status==="success") ghlCell = `<span style="font-size:9px;color:#16A34A;font-weight:bold;">✓ GHL</span>`;
+            else if (gs?.status==="error")   ghlCell = `<button data-pushlead="${lead.id}" class="btn" style="background:#DC2626;color:white;border-radius:4px;padding:2px 5px;font-size:8px;">Retry</button>`;
+            return `
+            <tr style="background:${i%2===0?"white":"#F9FAFB"};border-bottom:1px solid #E5E7EB;">
+              <td style="padding:6px 9px;font-size:10px;color:#9CA3AF;">${lead.id+1}</td>
+              <td style="padding:6px 9px;"><div style="font-weight:bold;font-size:12px;color:#111;">${lead.firstName} ${lead.lastName}</div><div style="font-size:9px;color:#9CA3AF;font-family:monospace;">${lead.mediCalNumber}</div></td>
+              <td style="padding:6px 9px;font-size:10px;color:#374151;white-space:nowrap;">${lead.age}y · ${lead.language}</td>
+              <td style="padding:6px 9px;font-size:10px;max-width:130px;"><div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:125px;" title="${lead.pcpName}">${lead.pcpName||"—"}</div></td>
+              <td style="padding:6px 9px;"><span style="background:${lead.isDHS?"#FEE2E2":"#F3F4F6"};color:${lead.isDHS?"#991B1B":"#374151"};border-radius:4px;padding:2px 5px;font-weight:bold;font-size:9px;font-family:monospace;">${lead.ipa||"—"}</span></td>
+              <td style="padding:6px 9px;text-align:center;">${lead.hasMBI?'<span style="color:#16A34A;font-weight:bold;font-size:13px;">✓</span>':'<span style="color:#DC2626;font-size:8px;font-weight:bold;">NEEDED</span>'}</td>
+              <td style="padding:6px 9px;"><span style="background:${sty.bg};color:${sty.tx};border:1px solid ${sty.bd};border-radius:10px;padding:2px 7px;font-size:8px;font-weight:bold;white-space:nowrap;">${lead.status}</span></td>
+              <td style="padding:6px 9px;min-width:90px;">${pcpCell}</td>
+              <td style="padding:6px 9px;min-width:60px;">${ghlCell}</td>
+              <td style="padding:6px 9px;">
+                <button data-sunfire="${lead.id}" class="btn" style="background:${lead.hasMBI?"#0D7377":"#9CA3AF"};color:white;padding:3px 7px;font-size:8px;border-radius:4px;" title="${lead.hasMBI?"Open Sunfire + copy MBI":"Get MBI first"}">
+                  ☀️${lead.hasMBI?" MBI":""}
+                </button>
+              </td>
+              <td style="padding:6px 9px;"><button data-openlead="${lead.id}" class="btn" style="background:#1B4F8A;color:white;padding:4px 9px;font-size:9px;">Open →</button></td>
+            </tr>`;
+          }).join("")}
+        </tbody>
+      </table>
+    </div>
+    ${!fLeads.length?`<div style="text-align:center;padding:34px;color:#9CA3AF;font-size:13px;">No leads match this filter.</div>`:""}
+  </div>
+  <div style="text-align:center;margin-top:8px;font-size:9px;color:#9CA3AF;">
+    ${fLeads.length} of ${leads.length} leads shown &nbsp;·&nbsp; Click "Open →" for full detail + AI talking points &nbsp;·&nbsp; "Verify All PCPs" checks live LA Care FHIR directory
+  </div>
+</div>`;
+}
+
+function attachResultsEvents() {
+  document.getElementById("btn-batch-verify")?.addEventListener("click", batchVerifyAllPCPs);
+  document.getElementById("btn-push-all")?.addEventListener("click", pushAllToGHL);
+  document.getElementById("btn-slack")?.addEventListener("click", generateSlack);
+  document.getElementById("btn-settings-results")?.addEventListener("click", () => setState({settingsOpen:true}));
+  document.getElementById("btn-new-file")?.addEventListener("click", () => setState({view:"upload",leads:[],slackText:"",agentId:null,settingsOpen:false}));
+  document.getElementById("btn-copy-slack")?.addEventListener("click", () => copyText(state.slackText,"slack"));
+  document.getElementById("btn-close-slack")?.addEventListener("click", () => setState({slackText:""}));
+
+  document.querySelectorAll("[data-filter]").forEach(el =>
+    el.addEventListener("click", () => setState({filter: el.dataset.filter})));
+  document.querySelectorAll("[data-verifylead]").forEach(el =>
+    el.addEventListener("click", () => { const l=state.leads.find(l=>l.id===+el.dataset.verifylead); if(l) verifySinglePCP(l); }));
+  document.querySelectorAll("[data-pushlead]").forEach(el =>
+    el.addEventListener("click", () => { const l=state.leads.find(l=>l.id===+el.dataset.pushlead); if(l) pushLeadToGHL(l); }));
+  document.querySelectorAll("[data-sunfire]").forEach(el =>
+    el.addEventListener("click", () => {
+      const lead = state.leads.find(l => l.id === +el.dataset.sunfire);
+      if (!lead) return;
+      if (lead.hasMBI) copyText(lead.mbi, "mbi_sf_"+lead.id);
+      window.open("https://www.sunfirematrix.com/app/agent/int/#/dashboard", "_blank");
+    }));
+  document.querySelectorAll("[data-openlead]").forEach(el =>
+    el.addEventListener("click", () => setState({selectedLeadId:+el.dataset.openlead, view:"detail"})));
+
+  // Agent picker
+  Object.keys(AGENTS).forEach(id =>
+    document.getElementById(`pick-${id}`)?.addEventListener("click", () => setState({agentId:id, agentPickerOpen:false})));
+
+  attachModalEvents();
+}
+
+// ── DETAIL VIEW ──────────────────────────────────────────────────
+function renderDetail() {
+  const lead = selectedLead();
+  if (!lead) { setState({view:"results"}); return ""; }
+  const ag   = agent();
+  const sty  = ss(lead.status);
+  const gs   = state.ghlStatus[lead.id];
+  const v    = lead.pcpVerification;
+  const vSty = v ? (PCP_STYLE[v.status]||PCP_STYLE.error) : null;
+  const isVerifying = state.pcpVerifying[lead.id];
+  const aiText = state.aiAnalysis[lead.id];
+  const aiLoading = state.aiLoading[lead.id];
+
+  return `
+<div style="min-height:100vh;background:#EEF2F7;padding:12px;">
+  ${state.settingsOpen ? renderSettingsModal() : ""}
+
+  <!-- BACK BAR -->
+  <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap;">
+    <button id="btn-back" class="btn" style="background:#1B4F8A;color:white;padding:7px 16px;font-size:13px;">← Back</button>
+    <span style="font-size:17px;font-weight:bold;color:#1B4F8A;">${lead.firstName} ${lead.lastName}</span>
+    <span style="background:${sty.bg};color:${sty.tx};border:1px solid ${sty.bd};border-radius:20px;padding:4px 14px;font-size:11px;font-weight:bold;">${lead.status}</span>
+    ${ag?`<span style="background:${ag.color};color:white;border-radius:20px;padding:4px 12px;font-size:11px;font-weight:bold;">${ag.name}</span>`:""}
+    <div style="margin-left:auto;display:flex;gap:6px;">
+      ${lead.id>0?`<button id="btn-prev" class="btn" style="background:#E5E7EB;padding:5px 10px;font-size:12px;">◀</button>`:""}
+      ${lead.id<state.leads.length-1?`<button id="btn-next" class="btn" style="background:#E5E7EB;padding:5px 10px;font-size:12px;">▶</button>`:""}
+      <button id="btn-settings-detail" class="btn" style="background:#E5E7EB;padding:5px 10px;font-size:11px;">⚙️</button>
+    </div>
+  </div>
+
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+
+    <!-- LEAD INFO -->
+    <div style="background:white;border-radius:10px;padding:16px;box-shadow:0 2px 8px rgba(0,0,0,0.06);">
+      <div style="font-weight:bold;color:#1B4F8A;margin-bottom:10px;font-size:13px;">📋 Lead Information</div>
+      ${[["Medi-Cal #",lead.mediCalNumber],["MBI",lead.mbi||"⚠️ PENDING LOOKUP"],["Date of Birth",lead.dob],["Age / Gender",`${lead.age} / ${lead.gender}`],["Language",lead.language],["Mobile",lead.mobile||lead.phone||"—"],["Address",`${lead.address}, ${lead.city} ${lead.zip}`],["Lead Date",lead.leadDate]].map(([k,v])=>`
+      <div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #F3F4F6;font-size:12px;">
+        <span style="color:#9CA3AF;min-width:90px;">${k}</span>
+        <span style="font-weight:600;color:${String(v).includes("PENDING")?"#DC2626":"#111"};text-align:right;max-width:200px;">${v}</span>
+      </div>`).join("")}
+    </div>
+
+    <!-- SCRUB RESULTS + GHL -->
+    <div style="background:white;border-radius:10px;padding:16px;box-shadow:0 2px 8px rgba(0,0,0,0.06);">
+      <div style="font-weight:bold;color:#1B4F8A;margin-bottom:10px;font-size:13px;">🏥 Scrub Results</div>
+      ${[["PCP Name",lead.pcpName||"None assigned"],["IPA/Network",lead.ipa||"—"],["PCP Network",lead.pcpNetworkLabel||(lead.isDHS?"LA County Medical Facility (DHS)":"Pending Verification")],["MBI Status",lead.hasMBI?"✅ On File — "+lead.mbi:"❌ Lookup required"],["No PCP",lead.noPCP?"💡 Yes — help choose LA Care PCP":"No"],["GHL Tag",lead.tag],["Pipeline Stage",lead.ghlStage]].map(([k,v])=>`
+      <div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #F3F4F6;font-size:12px;">
+        <span style="color:#9CA3AF;min-width:90px;">${k}</span><span style="font-weight:600;text-align:right;max-width:190px;">${v}</span>
+      </div>`).join("")}
+      <div style="margin-top:12px;padding-top:10px;border-top:2px solid #E5E7EB;">
+        ${!gs?`<button id="btn-push-lead" class="btn" style="width:100%;background:${ag?.ghlApiKey?"#FF6B2C":"#9CA3AF"};color:white;padding:9px;font-size:13px;">${ag?.ghlApiKey?`📥 Push to ${ag?.name||"GHL"}'s GHL`:"⚙️ Set API Key in Settings"}</button>`:""}
+        ${gs?.status==="pushing"?`<div style="text-align:center;color:#FF6B2C;font-size:13px;padding:7px;">⏳ Pushing to GHL…</div>`:""}
+        ${gs?.status==="success"?`<div style="text-align:center;color:#16A34A;font-size:13px;padding:7px;font-weight:bold;">✅ Added to ${ag?.name}'s GHL!</div>`:""}
+        ${gs?.status==="error"?`<div><div style="color:#DC2626;font-size:11px;margin-bottom:4px;">${gs.msg}</div><button id="btn-push-lead" class="btn" style="width:100%;background:#DC2626;color:white;padding:7px;font-size:12px;">Retry Push</button></div>`:""}
+      </div>
+    </div>
+
+    <!-- PCP VERIFICATION -->
+    <div style="background:white;border-radius:10px;padding:16px;box-shadow:0 2px 8px rgba(0,0,0,0.06);">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+        <div style="font-weight:bold;color:#1E40AF;font-size:13px;">🔍 LA Care FHIR — Live PCP Verification</div>
+        ${!lead.isDHS&&!lead.noPCP?`<button id="btn-verify-pcp" class="btn" style="background:${isVerifying?"#9CA3AF":"#1E40AF"};color:white;padding:5px 12px;font-size:11px;">${isVerifying?"⏳ Checking…":"🔍 Verify Now"}</button>`:""}
+      </div>
+      ${lead.isDHS?`<div style="background:#FEF3C7;border-radius:8px;padding:12px;font-size:12px;color:#92400E;">⚠️ <strong>LA County Medical Facility (DHS)</strong> — this facility doesn't accept Medicare Advantage plans, but the <strong>member is still eligible</strong> for MA enrollment. Find an alternative carrier (Anthem, Molina, SCAN) that serves their area.</div>`:""}
+      ${lead.mbiWithheld&&!lead.isDHS?`<div style="background:#FEF9C3;border-radius:8px;padding:12px;font-size:12px;color:#713F12;">⏳ <strong>LA Care shows "LA Care Health Plan"</strong> as the PCP — this means the member has Medicare but LA Care did not provide the MBI. Run the Humana DSNP lookup to retrieve it, then ask their Medicare doctor on the call.</div>`:""}
+      ${lead.pcpUnknown&&!lead.isDHS?`<div style="background:#DBEAFE;border-radius:8px;padding:12px;font-size:12px;color:#1E40AF;">💬 <strong>Medicare PCP is unknown to LA Care.</strong> This member has Medicare but their doctor isn't reflected in the LA Care file. Ask who their primary doctor is during the call, then verify in LA Care network or find alternate carrier.</div>`:""}
+      ${lead.isTurning65?`<div style="background:#FDF4FF;border-radius:8px;padding:12px;font-size:12px;color:#6B21A8;">🎂 <strong>Turning 65 — ICEP Window.</strong> Member is aging into Medicare. Confirm Part A & B effective date and enroll during Initial Coverage Election Period.</div>`:""}
+      ${lead.noPCP&&!lead.isDHS?`<div style="background:#D1FAE5;border-radius:8px;padding:12px;font-size:12px;color:#065F46;">💡 <strong>Enrollment opportunity.</strong> No PCP assigned — help them choose an in-network doctor during sign-up.</div>`:""}
+      ${!lead.isDHS&&!lead.noPCP&&!v&&!isVerifying?`<div style="background:#EFF6FF;border-radius:8px;padding:12px;font-size:12px;color:#1E40AF;"><strong>Ready to verify: "${lead.pcpName}"</strong><br><br>Will search LA Care's live FHIR provider directory and check their Medicare Plus network. No login required.</div>`:""}
+      ${isVerifying?`<div style="background:#EFF6FF;border-radius:8px;padding:14px;font-size:12px;color:#1E40AF;text-align:center;">⏳ Searching LA Care FHIR directory for "${lead.pcpName}"…<br><span style="font-size:10px;opacity:0.7;">Usually takes 3–8 seconds</span></div>`:""}
+      ${v&&vSty?`
+      <div style="background:${vSty.bg};border-radius:8px;padding:12px;margin-bottom:${v.match?10:0}px;">
+        <div style="font-weight:bold;font-size:13px;color:${vSty.tx};margin-bottom:4px;">${vSty.icon} ${v.message}</div>
+        <div style="font-size:11px;color:${vSty.tx};opacity:0.75;">Searched for: "${v.searchName||""}" &nbsp;·&nbsp; ${v.total!==undefined?`${v.total} result(s) found`:""}</div>
+      </div>
+      ${v.match?`
+      <div style="background:#F9FAFB;border-radius:8px;padding:12px;border:1px solid #E5E7EB;margin-bottom:8px;">
+        <div style="font-weight:bold;font-size:11px;color:#374151;margin-bottom:6px;">📋 Matched Provider Record</div>
+        ${[["Name",v.match.name],["Specialty",v.match.specialty],["Organization",v.match.org],["Location",v.match.location],["Network",v.match.network]].filter(([,val])=>val).map(([k,val])=>`
+        <div style="display:flex;gap:8px;font-size:11px;padding:2px 0;">
+          <span style="color:#9CA3AF;min-width:85px;">${k}</span><span style="font-weight:600;">${val}</span>
+        </div>`).join("")}
+      </div>`:""}
+      ${v.status==="not_found"?`
+      <div style="background:#FEF2F2;border-radius:6px;padding:10px;font-size:11px;color:#991B1B;margin-bottom:8px;">
+        ❌ Not found in LA Care directory — PCP is out-of-network. Find the nearest location below.
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-bottom:6px;">
+        <a href="https://www.google.com/maps/search/${encodeURIComponent((lead.pcpName||"").trim())}+near+${encodeURIComponent((lead.zip||lead.city||"").trim())}" target="_blank"
+          style="display:flex;align-items:center;justify-content:center;gap:6px;background:#1B4F8A;color:white;border-radius:7px;padding:9px 10px;font-size:11px;font-weight:bold;text-decoration:none;">
+          📍 Find Nearest Location
+        </a>
+        <a href="https://www.google.com/search?q=${encodeURIComponent((lead.pcpName||"").trim())}+accepts+Medicare+near+${encodeURIComponent((lead.zip||lead.city||"").trim())}" target="_blank"
+          style="display:flex;align-items:center;justify-content:center;gap:6px;background:#065F46;color:white;border-radius:7px;padding:9px 10px;font-size:11px;font-weight:bold;text-decoration:none;">
+          ✅ Verify Medicare Accepted
+        </a>
+      </div>
+      <div style="font-size:9px;color:#6B7280;text-align:center;">Searches pre-filled with PCP name + prospect zip ${lead.zip||lead.city||""}</div>
+      `:""}
+      ${(v.status==="lacare_not_medicare"||v.status==="found_unconfirmed")?`<div style="background:#FFFBEB;border-radius:6px;padding:9px;font-size:11px;color:#92400E;">⚠️ Found in LA Care but Medicare Plus plan not confirmed. Call LA Care at (833) 522-3767 to verify, or check the web directory.</div>`:""}
+      ${(v.status==="cors_error"||v.status==="timeout")?`<div style="background:#F3F4F6;border-radius:6px;padding:9px;font-size:11px;">API unreachable from this browser. <a href="${lead.lacareUrl}" target="_blank" style="color:#1B4F8A;font-weight:bold;">Open LA Care Directory →</a></div>`:""}
+      <button id="btn-reverify" class="btn" style="background:transparent;color:#1B4F8A;border:1px solid #BFDBFE;padding:3px 10px;font-size:10px;margin-top:4px;">Re-verify</button>
+      `:""}
+    </div>
+
+    <!-- RIGHT COLUMN: HUMANA + GHL NOTES -->
+    <div style="display:flex;flex-direction:column;gap:12px;">
+      <div style="background:white;border-radius:10px;padding:14px;box-shadow:0 2px 8px rgba(0,0,0,0.06);">
+        <div style="font-weight:bold;color:#0D7377;font-size:12px;margin-bottom:8px;">☀️ Sunfire — Plan Lookup</div>
+        <div style="background:#F0FDFA;border-radius:6px;padding:10px;font-family:monospace;font-size:12px;margin-bottom:8px;">
+          <div style="margin-bottom:4px;">MBI: <strong style="color:#0D7377;">${lead.hasMBI ? lead.mbi : "⚠️ Not yet retrieved"}</strong>
+            ${lead.hasMBI ? `<button id="btn-copy-mbi-sf" class="btn" style="margin-left:8px;background:#0D7377;color:white;padding:1px 7px;font-size:9px;border-radius:4px;">${state.copied["mbi_sf_"+lead.id]?"✓ Copied":"Copy"}</button>` : ""}
+          </div>
+          <div>DOB: <strong style="color:#0D7377;">${lead.dob}</strong>
+            <button id="btn-copy-dob-sf" class="btn" style="margin-left:8px;background:#0D7377;color:white;padding:1px 7px;font-size:9px;border-radius:4px;">${state.copied["dob_sf_"+lead.id]?"✓ Copied":"Copy"}</button>
+          </div>
+        </div>
+        <button id="btn-open-sunfire" class="btn" style="width:100%;background:#0D7377;color:white;padding:9px;font-size:13px;margin-bottom:5px;">
+          ☀️ Open Sunfire${lead.hasMBI?" — MBI Copied to Clipboard":""}
+        </button>
+        <div style="font-size:9px;color:#6B7280;text-align:center;">
+          ${lead.hasMBI ? "Click above → Sunfire opens + MBI is ready to paste" : "Get MBI from Humana DSNP first, then use Sunfire for plan lookup"}
+        </div>
+      </div>
+      ${!lead.hasMBI?`
+      <div style="background:white;border-radius:10px;padding:14px;box-shadow:0 2px 8px rgba(0,0,0,0.06);">
+        <div style="font-weight:bold;color:#92400E;font-size:12px;margin-bottom:8px;">⏳ Humana DSNP — MBI Lookup Required</div>
+        <div style="background:#FFFBEB;border-radius:6px;padding:10px;font-family:monospace;font-size:12px;">
+          <div>Medi-Cal: <strong style="color:#1B4F8A;">${lead.mediCalNumber}</strong>
+            <button id="btn-copy-mc" class="btn" style="margin-left:8px;background:#1B4F8A;color:white;padding:1px 7px;font-size:9px;border-radius:4px;">${state.copied["mc_"+lead.id]?"✓":"Copy"}</button>
+          </div>
+          <div style="margin-top:4px;">DOB: <strong style="color:#1B4F8A;">${lead.dob}</strong>
+            <button id="btn-copy-dob" class="btn" style="margin-left:8px;background:#1B4F8A;color:white;padding:1px 7px;font-size:9px;border-radius:4px;">${state.copied["dob_"+lead.id]?"✓":"Copy"}</button>
+          </div>
+        </div>
+        <div style="font-size:10px;color:#92400E;margin-top:6px;">Log into Humana DSNP tool, paste Medi-Cal # and DOB to retrieve MBI.</div>
+      </div>`:""}
+      <div style="background:white;border-radius:10px;padding:14px;box-shadow:0 2px 8px rgba(0,0,0,0.06);flex:1;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <div style="font-weight:bold;color:#1B4F8A;font-size:12px;">📝 GHL Contact Notes</div>
+          <button id="btn-copy-ghl" class="btn" style="background:${state.copied["ghl_"+lead.id]?"#16A34A":"#1B4F8A"};color:white;padding:3px 10px;font-size:10px;">${state.copied["ghl_"+lead.id]?"✓ Copied!":"Copy"}</button>
+        </div>
+        <pre style="font-size:10px;color:#374151;background:#F9FAFB;border-radius:7px;padding:9px;line-height:1.8;max-height:200px;overflow:auto;">${lead.ghlNotes}</pre>
+      </div>
+    </div>
+
+  </div>
+
+  <!-- AI ANALYSIS -->
+  <div style="background:white;border-radius:10px;padding:16px;box-shadow:0 2px 8px rgba(0,0,0,0.06);margin-top:12px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <div style="font-weight:bold;color:#7C3AED;font-size:13px;">🤖 AI Analysis & Talking Points</div>
+      <div style="display:flex;gap:6px;">
+        ${!aiText&&!aiLoading?`<button id="btn-ai-generate" class="btn" style="background:#7C3AED;color:white;padding:6px 16px;font-size:12px;">Generate</button>`:""}
+        ${aiText?`<button id="btn-copy-ai" class="btn" style="background:${state.copied["ai_"+lead.id]?"#16A34A":"#7C3AED"};color:white;padding:4px 12px;font-size:11px;">${state.copied["ai_"+lead.id]?"✓ Copied!":"Copy"}</button>`:""}
+      </div>
+    </div>
+    ${aiLoading?`<div style="color:#7C3AED;font-size:12px;padding:8px 0;">🔄 Generating talking points — incorporating PCP verification result…</div>`:""}
+    ${aiText?`<pre style="font-family:'Segoe UI',Arial,sans-serif;font-size:12px;color:#374151;background:#F5F3FF;border-radius:8px;padding:12px;line-height:1.7;">${aiText}</pre>`:""}
+    ${!aiText&&!aiLoading?`<div style="font-size:11px;color:#9CA3AF;background:#F9FAFB;border-radius:6px;padding:10px;">${v?"Click Generate — AI will incorporate the live PCP verification result into the talking points.":"Click Generate for eligibility assessment and personalized talking points. Verify PCP first for best results."}</div>`:""}
+  </div>
+</div>`;
+}
+
+function attachDetailEvents() {
+  const lead = selectedLead();
+  if (!lead) return;
+  document.getElementById("btn-back")?.addEventListener("click", () => setState({view:"results"}));
+  document.getElementById("btn-prev")?.addEventListener("click", () => setState({selectedLeadId:lead.id-1}));
+  document.getElementById("btn-next")?.addEventListener("click", () => setState({selectedLeadId:lead.id+1}));
+  document.getElementById("btn-settings-detail")?.addEventListener("click", () => setState({settingsOpen:true}));
+  document.getElementById("btn-verify-pcp")?.addEventListener("click", () => verifySinglePCP(lead));
+  document.getElementById("btn-reverify")?.addEventListener("click", () => verifySinglePCP(lead));
+  document.getElementById("btn-push-lead")?.addEventListener("click", () => pushLeadToGHL(lead));
+  document.getElementById("btn-ai-generate")?.addEventListener("click", () => runAI(lead));
+  document.getElementById("btn-copy-ghl")?.addEventListener("click", () => copyText(lead.ghlNotes,"ghl_"+lead.id));
+  document.getElementById("btn-copy-mc")?.addEventListener("click", () => copyText(lead.mediCalNumber,"mc_"+lead.id));
+  document.getElementById("btn-copy-dob")?.addEventListener("click", () => copyText(lead.dob,"dob_"+lead.id));
+  document.getElementById("btn-copy-mbi-sf")?.addEventListener("click", () => copyText(lead.mbi,"mbi_sf_"+lead.id));
+  document.getElementById("btn-copy-dob-sf")?.addEventListener("click", () => copyText(lead.dob,"dob_sf_"+lead.id));
+  document.getElementById("btn-open-sunfire")?.addEventListener("click", () => {
+    if (lead.hasMBI) copyText(lead.mbi, "mbi_sf_"+lead.id);
+    window.open("https://www.sunfirematrix.com/app/agent/int/#/dashboard", "_blank");
+  });
+  document.getElementById("btn-copy-ai")?.addEventListener("click", () => aiText && copyText(state.aiAnalysis[lead.id],"ai_"+lead.id));
+  attachModalEvents();
+}
+
+// ─────────────────────────────────────────────────────────────────
+// BOOT
+// ─────────────────────────────────────────────────────────────────
+render();
+</script>
+</body>
+</html>
